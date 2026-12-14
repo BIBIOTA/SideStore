@@ -8,8 +8,26 @@
 
 import Foundation
 import SideSign
+import AnisetteKit
 
 enum AnisetteProvider {
+    /// Apple's machine-provisioning endpoint (MidService/startMachineProvisioning,
+    /// "SPIM") currently answers most requests with a generic HTTP 503 page. Measured
+    /// on 2026-12-14, roughly 10-15% of requests succeed at random: the outcome
+    /// does not depend on headers, Content-Type, device identifier or Apple edge IP.
+    /// A bounded retry therefore gets provisioning through, so each failover round
+    /// that ends in an Apple 503 is repeated, up to this many rounds in total.
+    private static let maxApple503Rounds = 8
+    private static let apple503RetryDelay: UInt64 = 3_000_000_000 // 3 s
+
+    private static func isTransientApple503(_ error: Error) -> Bool {
+        if let kitError = error as? AnisetteKit.AnisetteError,
+           case .httpError(let statusCode, _) = kitError {
+            return statusCode == 503
+        }
+        return false
+    }
+
     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
         if UserDefaults.standard.useOnDeviceAnisette {
             debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
@@ -39,7 +57,7 @@ enum AnisetteProvider {
         }
         let servers = serverUrlStrings.compactMap { URL(string: $0) }
         guard !servers.isEmpty else {
-            throw AnisetteError.noServersConfigured
+            throw SideSign.AnisetteError.noServersConfigured
         }
 
         let lastServer = UserDefaults.standard.menuAnisetteURL
@@ -79,28 +97,50 @@ enum AnisetteProvider {
             )
         }
 
-        do {
-            let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
-            let (anisetteData, newAdiBlob) = try await attempt(existingAdiBlob: existingBlob)
-            if let freshBlob = newAdiBlob {
-                AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+        func fetchOnce() async throws -> ALTAnisetteData {
+            do {
+                let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+                let (anisetteData, newAdiBlob) = try await attempt(existingAdiBlob: existingBlob)
+                if let freshBlob = newAdiBlob {
+                    AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+                }
+                return anisetteData
+            } catch {
+                // A transient Apple 503 says nothing about the stored adi.pb, so keep it
+                // and let the outer loop retry instead of discarding valid state.
+                if isTransientApple503(error) { throw error }
+                // Community-verified remedy for Apple provisioning failures ("Apple PTM/TK
+                // endpoint returned HTTP 401", -22410, -45063, -29003; upstream #1745,
+                // #1790, #1793): a stale stored adi.pb makes Apple reject the provisioning
+                // exchange. Clear it (everything else is kept) and retry exactly once -
+                // the automatic equivalent of "Reset adi.pb". Bounded: at most one extra
+                // attempt, and only when a stored adi.pb existed and the fetch failed.
+                guard AnisetteConfigManager.shared.anisetteAdiBlob != nil else { throw error }
+                debugLog("[AnisetteProvider] Anisette fetch failed (\(error.localizedDescription)); clearing stored adi.pb and retrying once...")
+                AnisetteConfigManager.shared.anisetteAdiBlob = nil
+                let (anisetteData, newAdiBlob) = try await attempt(existingAdiBlob: nil)
+                if let freshBlob = newAdiBlob {
+                    AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+                }
+                return anisetteData
             }
-            return anisetteData
-        } catch {
-            // Community-verified remedy for Apple provisioning failures ("Apple PTM/TK
-            // endpoint returned HTTP 401", -22410, -45063, -29003; upstream #1745,
-            // #1790, #1793): a stale stored adi.pb makes Apple reject the provisioning
-            // exchange. Clear it (everything else is kept) and retry exactly once -
-            // the automatic equivalent of "Reset adi.pb". Bounded: at most one extra
-            // attempt, and only when a stored adi.pb existed and the fetch failed.
-            guard AnisetteConfigManager.shared.anisetteAdiBlob != nil else { throw error }
-            debugLog("[AnisetteProvider] Anisette fetch failed (\(error.localizedDescription)); clearing stored adi.pb and retrying once...")
-            AnisetteConfigManager.shared.anisetteAdiBlob = nil
-            let (anisetteData, newAdiBlob) = try await attempt(existingAdiBlob: nil)
-            if let freshBlob = newAdiBlob {
-                AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+        }
+
+        var round = 1
+        while true {
+            do {
+                let anisetteData = try await fetchOnce()
+                if round > 1 {
+                    debugLog("[AnisetteProvider] Apple provisioning succeeded on round \(round)/\(maxApple503Rounds).")
+                }
+                return anisetteData
+            } catch {
+                guard isTransientApple503(error), round < maxApple503Rounds else { throw error }
+                debugLog("[AnisetteProvider] Apple returned HTTP 503 on every server in round \(round)/\(maxApple503Rounds); retrying in 3 s...")
+                round += 1
+                // Throws CancellationError if the user cancels sign-in, ending the loop.
+                try await Task.sleep(nanoseconds: apple503RetryDelay)
             }
-            return anisetteData
         }
     }
 }
